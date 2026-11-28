@@ -361,6 +361,25 @@ async function loadShared(key, def) {
         return def;
     }
 }
+// Like loadShared, but a failed read is NOT silently turned into the default.
+// loadShared returns the default on ANY error, so a momentary storage hiccup at
+// start-up made the app believe the saved settings were the factory defaults
+// (default grade bands, empty special scales...) and then save those defaults
+// back over the real ones. This retries, and throws if the read keeps failing
+// so the caller can refuse to start instead of overwriting good data.
+async function loadSharedStrict(key, def) {
+    let lastErr;
+    for(let attempt = 0; attempt < 4; attempt++){
+        try {
+            const res = await window.storage.get(key, true);
+            return res && res.value != null ? JSON.parse(res.value) : def;
+        } catch (e) {
+            lastErr = e;
+            await new Promise((r)=>setTimeout(r, 500 * (attempt + 1)));
+        }
+    }
+    throw lastErr || new Error("Could not read " + key);
+}
 // The username of whoever is currently logged in -- set right after login
 // and cleared on logout. Every saveShared call stamps this into the
 // audit log so the Audit Log page shows the real username.
@@ -3997,6 +4016,7 @@ export default function App() {
     const [loginErr, setLoginErr] = useState("");
     const [sideOpen, setSideOpen] = useState(true);
     const [dataReady, setDataReady] = useState(false);
+    const [loadError, setLoadError] = useState(false);
     const [syncing, setSyncing] = useState(false);
     const [lastSyncedAt, setLastSyncedAt] = useState(null);
     // setter map + a ref mirror of the latest state, used by both the save
@@ -4282,24 +4302,31 @@ export default function App() {
         let mounted = true;
         (async ()=>{
             await migrateLocalStorageOnce();
-            const [s, tm, mm, b, sb, d, sc, acc, reqs, ini, lt, lm, gw, mp, et, rp] = await Promise.all([
-                loadShared("mkis_students", []),
-                loadShared("mkis_termmarks", {}),
-                loadShared("mkis_monthlymarks", {}),
-                loadShared("mkis_bands", DEFAULT_BANDS),
-                loadShared("mkis_special_bands", DEFAULT_SPECIAL_BANDS),
-                loadShared("mkis_divisions", DEFAULT_DIVISIONS),
-                loadShared("mkis_school", DEFAULT_SCHOOL),
-                loadShared("mkis_accounts", null),
-                loadShared("mkis_changerequests", []),
-                loadShared("mkis_initials", {}),
-                loadShared("mkis_locked_term", {}),
-                loadShared("mkis_locked_monthly", {}),
-                loadShared("mkis_groupwork", DEFAULT_GROUP_WORK),
-                loadShared("mkis_municipalperf", DEFAULT_MUNICIPAL_PERF),
-                loadShared("mkis_examtimetable", DEFAULT_EXAM_TIMETABLE),
-                loadShared("mkis_reports", DEFAULT_REPORTS)
+            let loaded;
+            try {
+                loaded = await Promise.all([
+                loadSharedStrict("mkis_students", []),
+                loadSharedStrict("mkis_termmarks", {}),
+                loadSharedStrict("mkis_monthlymarks", {}),
+                loadSharedStrict("mkis_bands", DEFAULT_BANDS),
+                loadSharedStrict("mkis_special_bands", DEFAULT_SPECIAL_BANDS),
+                loadSharedStrict("mkis_divisions", DEFAULT_DIVISIONS),
+                loadSharedStrict("mkis_school", DEFAULT_SCHOOL),
+                loadSharedStrict("mkis_accounts", null),
+                loadSharedStrict("mkis_changerequests", []),
+                loadSharedStrict("mkis_initials", {}),
+                loadSharedStrict("mkis_locked_term", {}),
+                loadSharedStrict("mkis_locked_monthly", {}),
+                loadSharedStrict("mkis_groupwork", DEFAULT_GROUP_WORK),
+                loadSharedStrict("mkis_municipalperf", DEFAULT_MUNICIPAL_PERF),
+                loadSharedStrict("mkis_examtimetable", DEFAULT_EXAM_TIMETABLE),
+                loadSharedStrict("mkis_reports", DEFAULT_REPORTS)
             ]);
+            } catch (e) {
+                if (mounted) setLoadError(true);
+                return;
+            }
+            const [s, tm, mm, b, sb, d, sc, acc, reqs, ini, lt, lm, gw, mp, et, rp] = loaded;
             if (!mounted) return;
             setStudents(s);
             setTermMarks(tm);
@@ -5329,6 +5356,47 @@ export default function App() {
         changeRequests
     ]);
     const gSearchHasResults = gSearchResults.pupils.length > 0 || gSearchResults.pages.length > 0 || gSearchResults.requests.length > 0;
+    if (!dataReady && loadError) {
+        return /*#__PURE__*/ _jsxs("div", {
+            style: {
+                minHeight: "100vh",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 14,
+                padding: 24,
+                textAlign: "center",
+                background: "#f1f5f9",
+                fontFamily: "'Segoe UI',system-ui,sans-serif",
+                color: "#1e3a6e"
+            },
+            children: [
+                /*#__PURE__*/ _jsx("div", {
+                    style: {
+                        fontWeight: 700,
+                        fontSize: 16
+                    },
+                    children: "Could not load your saved data"
+                }),
+                /*#__PURE__*/ _jsx("div", {
+                    style: {
+                        fontSize: 13,
+                        maxWidth: 420
+                    },
+                    children: "The database did not respond, so MKIS has not started — this protects your saved grading scales, marks and settings from being overwritten with defaults. Check the connection and try again."
+                }),
+                /*#__PURE__*/ _jsx("button", {
+                    onClick: ()=>window.location.reload(),
+                    style: {
+                        ...btnPrimary,
+                        padding: "8px 18px"
+                    },
+                    children: "Try again"
+                })
+            ]
+        });
+    }
     if (!dataReady) {
         return /*#__PURE__*/ _jsx("div", {
             style: {
