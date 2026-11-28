@@ -928,6 +928,10 @@ function resolveBandsInfo(cls, bands, specialBands, examType, year, term) {
         const arr = scale === null || scale === void 0 ? void 0 : scale.bands;
         if (!Array.isArray(arr) || !arr.length) continue;
         const types = scale.examTypes || [];
+        if (types.length === 0) {
+            skipped.push((scale.name || "Scale") + ": no exam types ticked (ignored)");
+            continue;
+        }
         if (examType && !types.includes(examType)) {
             skipped.push((scale.name || "Scale") + ": " + examType + " is not ticked");
             continue;
@@ -32497,6 +32501,26 @@ function AccountManager(param) {
 function GradingScaleNote(param) {
     let { cls, bands, specialBands, examType, year, term } = param;
     const info = resolveBandsInfo(cls, bands, specialBands, examType, year, term);
+    // Whole-mark gaps/overlaps in the scale in use (0-100): gap marks fall to the
+    // next band below; overlapping marks take the band listed first.
+    const gapMarks = [];
+    const overlapMarks = [];
+    for(let m = 0; m <= 100; m++){
+        const n = info.bands.filter((b)=>b && m >= b.min && m <= b.max).length;
+        if (n === 0) gapMarks.push(m);
+        else if (n > 1) overlapMarks.push(m);
+    }
+    const rangesOf = (arr)=>{
+        const out = [];
+        let st = null, pv = null;
+        for (const m of arr){
+            if (st === null) { st = pv = m; }
+            else if (m === pv + 1) pv = m;
+            else { out.push(st === pv ? "" + st : st + "\u2013" + pv); st = pv = m; }
+        }
+        if (st !== null) out.push(st === pv ? "" + st : st + "\u2013" + pv);
+        return out.join(", ");
+    };
     return /*#__PURE__*/ _jsxs("div", {
         className: "no-print",
         style: {
@@ -32518,6 +32542,20 @@ function GradingScaleNote(param) {
                     " \u2014 ",
                     info.bands.map((b)=>b.grade + " " + b.min + "\u2013" + b.max).join(" \u00b7 ")
                 ]
+            }),
+            gapMarks.length > 0 && /*#__PURE__*/ _jsx("div", {
+                style: {
+                    color: "#b91c1c",
+                    marginTop: 4
+                },
+                children: "\u26a0\ufe0f No band covers mark(s) " + rangesOf(gapMarks) + " \u2014 those marks are given the band just below them. Fix the Min/Max in Settings if that is not intended."
+            }),
+            overlapMarks.length > 0 && /*#__PURE__*/ _jsx("div", {
+                style: {
+                    color: "#b91c1c",
+                    marginTop: 4
+                },
+                children: "\u26a0\ufe0f More than one band covers mark(s) " + rangesOf(overlapMarks) + " \u2014 the band listed first is used."
             }),
             info.skipped.length > 0 && /*#__PURE__*/ _jsxs("div", {
                 style: {
@@ -32687,12 +32725,15 @@ function Settings(param) {
             if (owner === GENERAL_SCALE_KEY) continue;
             const entry = specialBands[owner];
             if (!entry || typeof entry !== "object") continue;
-            const add = (year, sc)=>{
+            const add = (year, sc, idx, kind)=>{
                 if (!sc || !Array.isArray(sc.bands) || !sc.bands.length) return;
                 const classes = Array.isArray(sc.classes) ? sc.classes : [owner];
                 const terms = Array.isArray(sc.terms) ? sc.terms : TERMS;
                 allSpecialRows.push({
-                    cls: owner,
+                    cls: classes.includes(owner) || !classes.length ? owner : classes[0],
+                    owner,
+                    idx,
+                    kind,
                     year,
                     term: terms[0],
                     text: (sc.name || "Scale") + " | " + (year ? "Year " + year : "legacy: every year") + " | classes: " + classes.join(", ") + " | terms: " + (Array.isArray(sc.terms) ? sc.terms.join(", ") : "all") + " | exams: " + ((sc.examTypes || []).join(", ") || "none ticked") + " | " + sc.bands.map((b)=>b.grade + " " + b.min + "-" + b.max).join(" ")
@@ -32703,21 +32744,55 @@ function Settings(param) {
                     name: "Scale 1",
                     bands: entry,
                     examTypes: SPECIAL_SCALE_EXAM_TYPES
-                });
+                }, 0, "legacyArray");
                 continue;
             }
             for (const k of Object.keys(entry)){
                 if (k === "bands" || k === "examTypes") continue;
                 const sc = entry[k] && entry[k].scales;
-                if (Array.isArray(sc)) sc.forEach((x)=>add(k, x));
+                if (Array.isArray(sc)) sc.forEach((x, xi)=>add(k, x, xi, "year"));
             }
             if (Array.isArray(entry.bands)) add(null, {
                 name: "Scale 1 (legacy)",
                 bands: entry.bands,
                 examTypes: entry.examTypes || SPECIAL_SCALE_EXAM_TYPES
-            });
+            }, 0, "legacyObj");
         }
     }
+    // Deletes one saved scale straight from the overview, whatever class it is
+    // stored under or ticked for.
+    const deleteRawScale = (r)=>{
+        if (!window.confirm("Delete " + r.text.split(" | ")[0] + " (" + (r.year ? "Year " + r.year : "legacy") + ", stored under " + r.owner + ")? This cannot be undone.")) return;
+        markEditing();
+        setSpecialBands((prev)=>{
+            const entry = prev[r.owner];
+            if (!entry) return prev;
+            if (r.kind === "legacyArray") return {
+                ...prev,
+                [r.owner]: {}
+            };
+            if (r.kind === "legacyObj") return {
+                ...prev,
+                [r.owner]: {
+                    ...entry,
+                    bands: undefined,
+                    examTypes: undefined
+                }
+            };
+            const yr = entry[r.year];
+            if (!yr || !Array.isArray(yr.scales)) return prev;
+            return {
+                ...prev,
+                [r.owner]: {
+                    ...entry,
+                    [r.year]: {
+                        ...yr,
+                        scales: yr.scales.filter((_, i)=>i !== r.idx)
+                    }
+                }
+            };
+        });
+    };
     // Rewrites the list of Scales stored under `owner` for the selected Year,
     // always saving in the current Year-keyed shape (this is also how legacy
     // data gets migrated the first time it's touched here).
@@ -33537,6 +33612,15 @@ function Settings(param) {
                                                 fontSize: 11
                                             },
                                             children: "Open"
+                                        }),
+                                        /*#__PURE__*/ _jsx("button", {
+                                            onClick: ()=>deleteRawScale(r),
+                                            style: {
+                                                ...btnDanger,
+                                                padding: "2px 8px",
+                                                fontSize: 11
+                                            },
+                                            children: "Delete"
                                         }),
                                         /*#__PURE__*/ _jsx("span", {
                                             children: r.text
