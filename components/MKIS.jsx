@@ -844,6 +844,39 @@ function scalesForClassYear(specialBands, cls, year) {
 // examType is omitted the exam-type check is skipped entirely (used by
 // callers -- like Group Work -- that aren't one of the scoped exam types and
 // should just follow the class/Year's first configured special scale).
+// ── General (default) grading scale, versioned per Term + Year ──────────────
+// Snapshots live in specialBands under a reserved key (so no new storage key is
+// needed): specialBands.__general["Term II__2026"] = [bands...]. A Term/Year
+// with its own snapshot always uses it, so changing the scale for a later term
+// never alters results already produced for earlier terms. A Term with no
+// snapshot of its own follows the most recent EARLIER snapshot (set once, it
+// carries forward); with none at all, the original default bands are used.
+// When the caller doesn't know the Term (some mock sheets), the Year's latest
+// Term is assumed.
+const GENERAL_SCALE_KEY = "__general";
+function termYearIndex(term, year) {
+    const t = TERMS.indexOf(term);
+    const y = Number(year);
+    return t < 0 || isNaN(y) ? NaN : y * 10 + t;
+}
+function generalBandsFor(base, specialBands, term, year) {
+    const g = specialBands && specialBands[GENERAL_SCALE_KEY];
+    if (!g || typeof g !== "object" || !year) return base;
+    const target = termYearIndex(term || TERMS[TERMS.length - 1], year);
+    if (isNaN(target)) return base;
+    let best = null;
+    let bestI = -1;
+    for (const k of Object.keys(g)){
+        const [t, y] = k.split("__");
+        const i = termYearIndex(t, y);
+        if (isNaN(i) || !Array.isArray(g[k]) || !g[k].length) continue;
+        if (i <= target && i > bestI) {
+            best = g[k];
+            bestI = i;
+        }
+    }
+    return best || base;
+}
 // Every Special Grading Scale that applies to a class in a Year, as
 // { owner, idx, scale } entries. A scale is STORED under one "owner" class
 // (specialBands[owner][year].scales[idx]) but can list several classes in
@@ -853,7 +886,7 @@ function scalesForClassYear(specialBands, cls, year) {
 function appliedScaleEntries(specialBands, cls, year) {
     const out = [];
     if (!specialBands || typeof specialBands !== "object") return out;
-    const owners = Object.keys(specialBands).sort((a, b)=>(a === cls ? -1 : b === cls ? 1 : 0));
+    const owners = Object.keys(specialBands).filter((o)=>o !== GENERAL_SCALE_KEY).sort((a, b)=>(a === cls ? -1 : b === cls ? 1 : 0));
     for (const owner of owners){
         scalesForClassYear(specialBands, owner, year).forEach((scale, idx)=>{
             if (!scale) return;
@@ -878,7 +911,7 @@ function bandsForClass(cls, bands, specialBands, examType, year, term) {
         if (term && Array.isArray(scale.terms) && !scale.terms.includes(term)) continue;
         return arr;
     }
-    return bands;
+    return generalBandsFor(bands, specialBands, term, year);
 }
 function gradeFor(score, bands) {
     if (score === undefined || score === null || isNaN(score)) return null;
@@ -15606,7 +15639,7 @@ function GroupWork(param) {
     const tk = "".concat(term, "__").concat(year);
     // Group Work always uses the GENERAL grading scale (never a Special/TAEB
     // scale override), so group aggregates match the school's normal grading.
-    const bands = defaultBands;
+    const bands = generalBandsFor(defaultBands, specialBands, term, year);
     const classStudents = useMemo(()=>students.filter((s)=>s.className === cls).sort((a, b)=>a.name.localeCompare(b.name)), [
         students,
         cls
@@ -32447,12 +32480,32 @@ function Settings(param) {
     // for -- a class can have entirely different scales set up in different
     // years (e.g. this year's P7 special scale vs. next year's).
     const [specialYear, setSpecialYear] = useState(school.year || String(new Date().getFullYear()));
+    // Term being edited, for both the General scale and the Special scales.
+    const [specialTerm, setSpecialTerm] = useState(TERMS[0]);
+    // General (default) scale for the selected Term + Year -- see generalBandsFor.
+    const genBands = generalBandsFor(bands, specialBands, specialTerm, specialYear);
+    const genHasOwn = !!(specialBands && specialBands[GENERAL_SCALE_KEY] && Array.isArray(specialBands[GENERAL_SCALE_KEY][specialTerm + "__" + specialYear]));
+    const setGenBands = (updater)=>{
+        markEditing();
+        setSpecialBands((prev)=>{
+            const cur = generalBandsFor(bands, prev, specialTerm, specialYear);
+            return {
+                ...prev,
+                [GENERAL_SCALE_KEY]: {
+                    ...prev[GENERAL_SCALE_KEY] || {},
+                    [specialTerm + "__" + specialYear]: updater(cur)
+                }
+            };
+        });
+    };
     // The named Scales ("Scale 1", "Scale 2", ...) configured for the selected
     // class in the selected Year. Handles the legacy pre-Year/pre-multi-Scale
     // shapes internally -- see scalesForClassYear.
     // Every Scale that applies to the selected class in the selected Year --
     // including ones stored under another class but ticked for this one.
-    const specialEntries = appliedScaleEntries(specialBands, specialCls, specialYear);
+    // Only Scales that cover the selected Term are listed/edited (no `terms`
+    // list = every Term).
+    const specialEntries = appliedScaleEntries(specialBands, specialCls, specialYear).filter((e)=>!Array.isArray(e.scale.terms) || e.scale.terms.includes(specialTerm));
     const specialScales = specialEntries.map((e)=>e.scale);
     // Rewrites the list of Scales stored under `owner` for the selected Year,
     // always saving in the current Year-keyed shape (this is also how legacy
@@ -32491,7 +32544,7 @@ function Settings(param) {
                 ...scales,
                 {
                     name: "Scale ".concat(scales.length + 1),
-                    bands: bands.map((b)=>({
+                    bands: generalBandsFor(bands, specialBands, specialTerm, specialYear).map((b)=>({
                             ...b
                         })),
                     examTypes: [],
@@ -32499,7 +32552,7 @@ function Settings(param) {
                         specialCls
                     ],
                     terms: [
-                        ...TERMS
+                        specialTerm
                     ]
                 }
             ]);
@@ -32520,11 +32573,42 @@ function Settings(param) {
                     name
                 } : sc));
     };
+    // Editing a Scale's bands only ever changes the Term being edited. If the
+    // Scale also covers other Terms, it is split: the edited copy keeps this
+    // Term only and the original keeps the other Terms with their old numbers,
+    // so earlier results are never re-graded.
     const updateScaleBands = (owner, idx, bandsUpdater)=>{
-        updateScales(owner, (scales)=>scales.map((sc, i)=>i === idx ? {
+        updateScales(owner, (scales)=>{
+            const sc = scales[idx];
+            if (!sc) return scales;
+            const terms = Array.isArray(sc.terms) ? sc.terms : [
+                ...TERMS
+            ];
+            if (terms.length > 1 && terms.includes(specialTerm)) {
+                const edited = {
                     ...sc,
-                    bands: bandsUpdater(sc.bands || [])
-                } : sc));
+                    bands: bandsUpdater(sc.bands || []),
+                    terms: [
+                        specialTerm
+                    ]
+                };
+                const original = {
+                    ...sc,
+                    name: sc.name + " (other terms)",
+                    terms: terms.filter((t)=>t !== specialTerm)
+                };
+                return [
+                    ...scales.slice(0, idx),
+                    edited,
+                    original,
+                    ...scales.slice(idx + 1)
+                ];
+            }
+            return scales.map((x, i)=>i === idx ? {
+                    ...x,
+                    bands: bandsUpdater(x.bands || [])
+                } : x);
+        });
     };
     // Generic "toggle one value in a list on a Scale" used by the exam-type,
     // class and Term checkboxes. `current` is what the list is treated as when
@@ -33187,6 +33271,12 @@ function Settings(param) {
                                     })
                                 ]
                             }),
+                            /*#__PURE__*/ _jsx(Sel, {
+                                label: "Term",
+                                value: specialTerm,
+                                onChange: setSpecialTerm,
+                                opts: TERMS
+                            }),
                             /*#__PURE__*/ _jsx("button", {
                                 onClick: addScale,
                                 style: {
@@ -33618,6 +33708,48 @@ function Settings(param) {
                     }),
                     /*#__PURE__*/ _jsxs("div", {
                         style: {
+                            display: "flex",
+                            gap: 10,
+                            alignItems: "flex-end",
+                            flexWrap: "wrap",
+                            marginBottom: 8
+                        },
+                        children: [
+                            /*#__PURE__*/ _jsx(Sel, {
+                                label: "Term",
+                                value: specialTerm,
+                                onChange: setSpecialTerm,
+                                opts: TERMS
+                            }),
+                            /*#__PURE__*/ _jsxs("div", {
+                                children: [
+                                    /*#__PURE__*/ _jsx("label", {
+                                        style: lbl,
+                                        children: "Year"
+                                    }),
+                                    /*#__PURE__*/ _jsx("input", {
+                                        type: "number",
+                                        value: specialYear,
+                                        onChange: (e)=>setSpecialYear(e.target.value),
+                                        style: {
+                                            ...inp,
+                                            width: 100
+                                        }
+                                    })
+                                ]
+                            })
+                        ]
+                    }),
+                    /*#__PURE__*/ _jsx("div", {
+                        style: {
+                            fontSize: 12,
+                            color: "#6b7280",
+                            marginBottom: 12
+                        },
+                        children: genHasOwn ? "This is the scale for " + specialTerm + " " + specialYear + ". It stays fixed for that term — changing a later term's scale never changes it." : "No scale has been saved for " + specialTerm + " " + specialYear + " yet, so it follows the latest earlier term's scale (or the original default). Editing the table below saves it for this term; earlier terms keep their own scales."
+                    }),
+                    /*#__PURE__*/ _jsxs("div", {
+                        style: {
                             overflowX: "auto"
                         },
                         children: [
@@ -33650,7 +33782,7 @@ function Settings(param) {
                                         })
                                     }),
                                     /*#__PURE__*/ _jsx("tbody", {
-                                        children: bands.map((b, i)=>/*#__PURE__*/ _jsxs("tr", {
+                                        children: genBands.map((b, i)=>/*#__PURE__*/ _jsxs("tr", {
                                                 style: {
                                                     background: i % 2 === 0 ? "white" : "#f8fafc"
                                                 },
@@ -33668,7 +33800,7 @@ function Settings(param) {
                                                                 value: b[f],
                                                                 onChange: (e)=>{
                                                                     markEditing();
-                                                                    setBands((prev)=>prev.map((x, j)=>j === i ? {
+                                                                    setGenBands((prev)=>prev.map((x, j)=>j === i ? {
                                                                                 ...x,
                                                                                 [f]: f === "min" || f === "max" ? Number(e.target.value) : e.target.value
                                                                             } : x));
@@ -33688,7 +33820,7 @@ function Settings(param) {
                                                         children: /*#__PURE__*/ _jsx("button", {
                                                             onClick: ()=>{
                                                                 markEditing();
-                                                                setBands((prev)=>prev.filter((_, j)=>j !== i));
+                                                                setGenBands((prev)=>prev.filter((_, j)=>j !== i));
                                                             },
                                                             style: {
                                                                 ...btnDanger,
@@ -33704,7 +33836,7 @@ function Settings(param) {
                                 ]
                             }),
                             /*#__PURE__*/ _jsx("button", {
-                                onClick: ()=>setBands((prev)=>[
+                                onClick: ()=>setGenBands((prev)=>[
                                             ...prev,
                                             {
                                                 min: 0,
