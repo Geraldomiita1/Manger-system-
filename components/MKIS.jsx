@@ -902,16 +902,36 @@ function appliedScaleEntries(specialBands, cls, year) {
 }
 // term is optional: a scale's `terms` list (undefined = every Term, which is
 // how all older scales behave) is only checked when the caller knows the Term.
-function bandsForClass(cls, bands, specialBands, examType, year, term) {
-    for (const { scale } of appliedScaleEntries(specialBands, cls, year)){
+function resolveBandsInfo(cls, bands, specialBands, examType, year, term) {
+    const entries = appliedScaleEntries(specialBands, cls, year);
+    const skipped = [];
+    for (const { scale } of entries){
         const arr = scale === null || scale === void 0 ? void 0 : scale.bands;
         if (!Array.isArray(arr) || !arr.length) continue;
         const types = scale.examTypes || [];
-        if (examType && !types.includes(examType)) continue;
-        if (term && Array.isArray(scale.terms) && !scale.terms.includes(term)) continue;
-        return arr;
+        if (examType && !types.includes(examType)) {
+            skipped.push((scale.name || "Scale") + ": " + examType + " is not ticked");
+            continue;
+        }
+        if (term && Array.isArray(scale.terms) && !scale.terms.includes(term)) {
+            skipped.push((scale.name || "Scale") + ": " + term + " is not ticked");
+            continue;
+        }
+        return {
+            bands: arr,
+            source: "Special scale \u201c" + (scale.name || "Scale") + "\u201d",
+            skipped
+        };
     }
-    return generalBandsFor(bands, specialBands, term, year);
+    const g = generalBandsFor(bands, specialBands, term, year);
+    return {
+        bands: g,
+        source: g === bands ? "Default scale (none saved for " + (term || "this term") + " " + year + ")" : "General scale saved in Settings",
+        skipped
+    };
+}
+function bandsForClass(cls, bands, specialBands, examType, year, term) {
+    return resolveBandsInfo(cls, bands, specialBands, examType, year, term).bands;
 }
 function gradeFor(score, bands) {
     if (score === undefined || score === null || isNaN(score)) return null;
@@ -14140,6 +14160,14 @@ function MonthlyExams(param) {
                         });
                     })()
                 ]
+            }),
+            /*#__PURE__*/ _jsx(GradingScaleNote, {
+                cls: cls,
+                bands: defaultBands,
+                specialBands: specialBands,
+                examType: "Monthly Exams",
+                year: year,
+                term: term
             }),
             /*#__PURE__*/ _jsx("div", {
                 ref: monthBlocksRef,
@@ -32396,6 +32424,49 @@ function AccountManager(param) {
 // ─── SETTINGS ────────────────────────────────────────────────────────────────
 // "Save now" button for the grading settings: flushes Grade Bands and Special
 // Grading Scales straight to the database and reads them back to confirm.
+// Shows which grading scale is actually being used for the current page, and
+// why a Special scale was skipped if one exists but doesn't match.
+function GradingScaleNote(param) {
+    let { cls, bands, specialBands, examType, year, term } = param;
+    const info = resolveBandsInfo(cls, bands, specialBands, examType, year, term);
+    return /*#__PURE__*/ _jsxs("div", {
+        className: "no-print",
+        style: {
+            background: "#f0f9ff",
+            border: "1px solid #bae6fd",
+            borderRadius: 8,
+            padding: "8px 12px",
+            fontSize: 12,
+            color: "#075985",
+            margin: "8px 0"
+        },
+        children: [
+            /*#__PURE__*/ _jsxs("div", {
+                children: [
+                    /*#__PURE__*/ _jsx("b", {
+                        children: "Grading scale in use: "
+                    }),
+                    info.source,
+                    " \u2014 ",
+                    info.bands.map((b)=>b.grade + " " + b.min + "\u2013" + b.max).join(" \u00b7 ")
+                ]
+            }),
+            info.skipped.length > 0 && /*#__PURE__*/ _jsxs("div", {
+                style: {
+                    color: "#b45309",
+                    marginTop: 4
+                },
+                children: [
+                    "\u26a0\ufe0f A Special scale exists for ",
+                    cls,
+                    " but was not used (",
+                    info.skipped.join("; "),
+                    "). Tick it in Settings \u2192 Special Grading Scale."
+                ]
+            })
+        ]
+    });
+}
 function SaveGradingButton(param) {
     let { save } = param;
     const [busy, setBusy] = useState(false);
@@ -32547,7 +32618,9 @@ function Settings(param) {
                     bands: generalBandsFor(bands, specialBands, specialTerm, specialYear).map((b)=>({
                             ...b
                         })),
-                    examTypes: [],
+                    examTypes: [
+                        ...SPECIAL_SCALE_EXAM_TYPES
+                    ],
                     classes: [
                         specialCls
                     ],
