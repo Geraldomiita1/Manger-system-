@@ -32535,6 +32535,41 @@ function GradingScaleNote(param) {
         ]
     });
 }
+// Text-friendly number box for Grade Band Min/Max. Keeps what the user is
+// typing as text (so the box can be emptied, and decimals like 79.5 can be
+// typed) and only pushes a real number up once the text is a valid number.
+function BandNumInput(param) {
+    let { value, onCommit, style, numeric } = param;
+    const [txt, setTxt] = useState(String(value));
+    const lastRef = useRef(value);
+    if (value !== lastRef.current && Number(txt) !== value) {
+        lastRef.current = value;
+        setTxt(String(value));
+    }
+    if (!numeric) return /*#__PURE__*/ _jsx("input", {
+        value: value,
+        onChange: (e)=>onCommit(e.target.value),
+        style: style
+    });
+    return /*#__PURE__*/ _jsx("input", {
+        inputMode: "decimal",
+        value: txt,
+        onChange: (e)=>{
+            const t = e.target.value;
+            if (!/^-?\d*\.?\d*$/.test(t)) return;
+            setTxt(t);
+            const n = Number(t);
+            if (t !== "" && t !== "-" && t !== "." && !isNaN(n)) {
+                lastRef.current = n;
+                onCommit(n);
+            }
+        },
+        onBlur: ()=>{
+            if (txt === "" || txt === "-" || txt === ".") setTxt(String(value));
+        },
+        style: style
+    });
+}
 function SaveGradingButton(param) {
     let { save } = param;
     const [busy, setBusy] = useState(false);
@@ -32646,6 +32681,43 @@ function Settings(param) {
     // list = every Term).
     const specialEntries = appliedScaleEntries(specialBands, specialCls, specialYear).filter((e)=>!Array.isArray(e.scale.terms) || e.scale.terms.includes(specialTerm));
     const specialScales = specialEntries.map((e)=>e.scale);
+    const allSpecialRows = [];
+    if (specialBands && typeof specialBands === "object") {
+        for (const owner of Object.keys(specialBands)){
+            if (owner === GENERAL_SCALE_KEY) continue;
+            const entry = specialBands[owner];
+            if (!entry || typeof entry !== "object") continue;
+            const add = (year, sc)=>{
+                if (!sc || !Array.isArray(sc.bands) || !sc.bands.length) return;
+                const classes = Array.isArray(sc.classes) ? sc.classes : [owner];
+                const terms = Array.isArray(sc.terms) ? sc.terms : TERMS;
+                allSpecialRows.push({
+                    cls: owner,
+                    year,
+                    term: terms[0],
+                    text: (sc.name || "Scale") + " | " + (year ? "Year " + year : "legacy: every year") + " | classes: " + classes.join(", ") + " | terms: " + (Array.isArray(sc.terms) ? sc.terms.join(", ") : "all") + " | exams: " + ((sc.examTypes || []).join(", ") || "none ticked") + " | " + sc.bands.map((b)=>b.grade + " " + b.min + "-" + b.max).join(" ")
+                });
+            };
+            if (Array.isArray(entry)) {
+                add(null, {
+                    name: "Scale 1",
+                    bands: entry,
+                    examTypes: SPECIAL_SCALE_EXAM_TYPES
+                });
+                continue;
+            }
+            for (const k of Object.keys(entry)){
+                if (k === "bands" || k === "examTypes") continue;
+                const sc = entry[k] && entry[k].scales;
+                if (Array.isArray(sc)) sc.forEach((x)=>add(k, x));
+            }
+            if (Array.isArray(entry.bands)) add(null, {
+                name: "Scale 1 (legacy)",
+                bands: entry.bands,
+                examTypes: entry.examTypes || SPECIAL_SCALE_EXAM_TYPES
+            });
+        }
+    }
     // Rewrites the list of Scales stored under `owner` for the selected Year,
     // always saving in the current Year-keyed shape (this is also how legacy
     // data gets migrated the first time it's touched here).
@@ -33430,6 +33502,49 @@ function Settings(param) {
                             })
                         ]
                     }),
+                    allSpecialRows.length > 0 && /*#__PURE__*/ _jsxs("div", {
+                        style: {
+                            background: "#fffbeb",
+                            border: "1px solid #fde68a",
+                            borderRadius: 8,
+                            padding: "10px 12px",
+                            marginBottom: 14,
+                            fontSize: 12,
+                            color: "#92400e"
+                        },
+                        children: [
+                            /*#__PURE__*/ _jsx("b", {
+                                children: "All saved Special Scales (every class, year and term) — a Special Scale overrides the General scale for the classes, terms and exam types it covers:"
+                            }),
+                            allSpecialRows.map((r, k)=>/*#__PURE__*/ _jsxs("div", {
+                                    style: {
+                                        marginTop: 6,
+                                        display: "flex",
+                                        gap: 8,
+                                        alignItems: "center",
+                                        flexWrap: "wrap"
+                                    },
+                                    children: [
+                                        /*#__PURE__*/ _jsx("button", {
+                                            onClick: ()=>{
+                                                setSpecialCls(r.cls);
+                                                if (r.year) setSpecialYear(String(r.year));
+                                                if (r.term) setSpecialTerm(r.term);
+                                            },
+                                            style: {
+                                                ...btnGhost,
+                                                padding: "2px 8px",
+                                                fontSize: 11
+                                            },
+                                            children: "Open"
+                                        }),
+                                        /*#__PURE__*/ _jsx("span", {
+                                            children: r.text
+                                        })
+                                    ]
+                                }, k))
+                        ]
+                    }),
                     specialEntries.length > 0 ? /*#__PURE__*/ _jsx("div", {
                         style: {
                             display: "flex",
@@ -33751,15 +33866,13 @@ function Settings(param) {
                                                                             style: {
                                                                                 padding: "4px 6px"
                                                                             },
-                                                                            children: /*#__PURE__*/ _jsx("input", {
+                                                                            children: /*#__PURE__*/ _jsx(BandNumInput, {
+                                                                                numeric: f === "min" || f === "max",
                                                                                 value: b[f],
-                                                                                onChange: (e)=>{
-                                                                                    const val = f === "min" || f === "max" ? Number(e.target.value) : e.target.value;
-                                                                                    updateScaleBands(owner, sIdx, (arr)=>arr.map((x, j)=>j === i ? {
+                                                                                onCommit: (n)=>updateScaleBands(owner, sIdx, (arr)=>arr.map((x, j)=>j === i ? {
                                                                                                 ...x,
-                                                                                                [f]: val
-                                                                                            } : x));
-                                                                                },
+                                                                                                [f]: n
+                                                                                            } : x)),
                                                                                 style: {
                                                                                     ...inp,
                                                                                     width: f === "label" ? 120 : 70,
@@ -33937,13 +34050,14 @@ function Settings(param) {
                                                             style: {
                                                                 padding: "4px 6px"
                                                             },
-                                                            children: /*#__PURE__*/ _jsx("input", {
+                                                            children: /*#__PURE__*/ _jsx(BandNumInput, {
+                                                                numeric: f === "min" || f === "max",
                                                                 value: b[f],
-                                                                onChange: (e)=>{
+                                                                onCommit: (n)=>{
                                                                     markEditing();
                                                                     setGenBands((prev)=>prev.map((x, j)=>j === i ? {
                                                                                 ...x,
-                                                                                [f]: f === "min" || f === "max" ? Number(e.target.value) : e.target.value
+                                                                                [f]: n
                                                                             } : x));
                                                                 },
                                                                 style: {
