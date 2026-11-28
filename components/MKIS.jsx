@@ -546,6 +546,34 @@ function mergeArrayById(remote, local, deletedIds) {
     if (deletedIds) deletedIds.forEach((id)=>byId.delete(id));
     return Array.from(byId.values());
 }
+// Removes whole branches (e.g. [studentId, "Term I__2026"]) from the STORED
+// copy before it is merged with this device's copy. deepMergeObjects only ever
+// adds/overwrites keys, so a Reset that merely cleared things locally could be
+// undone by the stored copy re-supplying the cleared marks. Purging the stored
+// branch first guarantees the reset reaches storage; anything this device still
+// holds (e.g. marks typed after the reset) is then merged back in on top.
+function purgeBranches(root, paths) {
+    if (!paths || !paths.length || !root || typeof root !== "object") return root;
+    const out = {
+        ...root
+    };
+    for (const path of paths){
+        let node = out;
+        for(let i = 0; i < path.length - 1 && node; i++){
+            const k = path[i];
+            if (!node[k] || typeof node[k] !== "object") {
+                node = null;
+                break;
+            }
+            node[k] = {
+                ...node[k]
+            };
+            node = node[k];
+        }
+        if (node) delete node[path[path.length - 1]];
+    }
+    return out;
+}
 function deepMergeObjects(remote, local) {
     // Recursively merges two plain-object trees (used for termMarks/monthlyMarks,
     // which are nested {studentId: {term: {subject: {field: value}}}} maps).
@@ -615,8 +643,8 @@ function mergeMunicipalPerf(remote, local) {
 // read-then-write path so a save never clobbers a *different* settings key.
 const MERGE_STRATEGIES = {
     mkis_students: (remote, local, ctx)=>mergeArrayById(remote, local, ctx === null || ctx === void 0 ? void 0 : ctx.deletedStudentIds),
-    mkis_termmarks: (remote, local)=>deepMergeObjects(remote, local),
-    mkis_monthlymarks: (remote, local)=>deepMergeObjects(remote, local),
+    mkis_termmarks: (remote, local, ctx)=>deepMergeObjects(purgeBranches(remote, ctx === null || ctx === void 0 ? void 0 : ctx.purgePaths), local),
+    mkis_monthlymarks: (remote, local, ctx)=>deepMergeObjects(purgeBranches(remote, ctx === null || ctx === void 0 ? void 0 : ctx.purgePaths), local),
     mkis_bands: (remote, local)=>local,
     mkis_special_bands: (remote, local)=>deepMergeObjects(remote, local),
     mkis_divisions: (remote, local)=>local,
@@ -816,19 +844,57 @@ function scalesForClassYear(specialBands, cls, year) {
 // examType is omitted the exam-type check is skipped entirely (used by
 // callers -- like Group Work -- that aren't one of the scoped exam types and
 // should just follow the class/Year's first configured special scale).
-function bandsForClass(cls, bands, specialBands, examType, year) {
-    const scales = scalesForClassYear(specialBands, cls, year);
-    for (const scale of scales){
+// Every Special Grading Scale that applies to a class in a Year, as
+// { owner, idx, scale } entries. A scale is STORED under one "owner" class
+// (specialBands[owner][year].scales[idx]) but can list several classes in
+// scale.classes (the P1..P7 checkboxes in Settings), in which case it applies
+// to each of them. A scale with no `classes` list (all older data) applies only
+// to its owner, exactly as before. Own scales come first, then shared ones.
+function appliedScaleEntries(specialBands, cls, year) {
+    const out = [];
+    if (!specialBands || typeof specialBands !== "object") return out;
+    const owners = Object.keys(specialBands).sort((a, b)=>(a === cls ? -1 : b === cls ? 1 : 0));
+    for (const owner of owners){
+        scalesForClassYear(specialBands, owner, year).forEach((scale, idx)=>{
+            if (!scale) return;
+            const classes = Array.isArray(scale.classes) ? scale.classes : [owner];
+            if (classes.includes(cls)) out.push({
+                owner,
+                idx,
+                scale
+            });
+        });
+    }
+    return out;
+}
+// term is optional: a scale's `terms` list (undefined = every Term, which is
+// how all older scales behave) is only checked when the caller knows the Term.
+function bandsForClass(cls, bands, specialBands, examType, year, term) {
+    for (const { scale } of appliedScaleEntries(specialBands, cls, year)){
         const arr = scale === null || scale === void 0 ? void 0 : scale.bands;
         if (!Array.isArray(arr) || !arr.length) continue;
         const types = scale.examTypes || [];
-        if (!examType || types.includes(examType)) return arr;
+        if (examType && !types.includes(examType)) continue;
+        if (term && Array.isArray(scale.terms) && !scale.terms.includes(term)) continue;
+        return arr;
     }
     return bands;
 }
 function gradeFor(score, bands) {
     if (score === undefined || score === null || isNaN(score)) return null;
-    return bands.find((b)=>score >= b.min && score <= b.max) || null;
+    if (!Array.isArray(bands)) return null;
+    const exact = bands.find((b)=>score >= b.min && score <= b.max);
+    if (exact) return exact;
+    // Gap-tolerant fallback: a scale like 50-59 / 60-69 leaves holes for marks
+    // such as 59.5, and a top band may stop short of 100. Rather than letting
+    // those fall through to F9, use the band with the highest Min that the
+    // mark has reached. Only a mark below EVERY band's Min stays ungraded.
+    let best = null;
+    for (const b of bands){
+        if (!b || typeof b.min !== "number" || isNaN(b.min)) continue;
+        if (score >= b.min && (!best || b.min > best.min)) best = b;
+    }
+    return best;
 }
 function aggOf(score, bands) {
     const g = gradeFor(score, bands);
@@ -3975,7 +4041,13 @@ export default function App() {
     // deleted on this device) passed alongside the raw value. Centralized
     // here so the reconnect-retry path below can reproduce the exact same
     // context the normal save effects use, instead of retrying "blind".
+    // Branches a Reset has asked to be removed from stored copies of
+    // termMarks / monthlyMarks, per key. Consumed once the save succeeds.
+    const purgePathsRef = useRef({});
     const getCtxForKey = useCallback((key)=>{
+        if (key === "mkis_termmarks" || key === "mkis_monthlymarks") return ()=>({
+                purgePaths: purgePathsRef.current[key] || []
+            });
         if (key === "mkis_students") return ()=>({
                 deletedStudentIds: deletedStudentIdsRef.current
             });
@@ -4016,6 +4088,12 @@ export default function App() {
         const run = async ()=>{
             inFlightRef.current.add(key);
             const localVal = stateRef.current[key]; // freshest value AT THE TIME THIS SAVE ACTUALLY RUNS
+            const ctxFn = ctx || getCtxForKey(key);
+            const ctxVal = ctxFn ? ctxFn() : undefined;
+            const purgeUsed = ctxVal && ctxVal.purgePaths ? [
+                ...ctxVal.purgePaths
+            ] : null;
+            let saveOk = false;
             // Mark this key as having an unsaved edit and back it up to real,
             // per-device localStorage BEFORE attempting the network write. If
             // the connection drops (or the app is closed) mid-save, the edit
@@ -4039,9 +4117,14 @@ export default function App() {
                     await writeAuditEntry(key, "UPDATE", lastAuditDetail.current[key] || "".concat(KEY_LABEL[key] || key, " updated"));
                     lastAuditDetail.current[key] = "";
                     lastSeenRef.current[key] = JSON.stringify(localVal);
-                    return;
+                    saveOk = true;
+                    return true;
                 }
-                const merged = await updateShared(key, localVal, ctx ? ctx() : undefined);
+                const merged = await updateShared(key, localVal, ctxVal);
+                saveOk = true;
+                if (purgeUsed && purgeUsed.length) {
+                    purgePathsRef.current[key] = (purgePathsRef.current[key] || []).filter((x)=>!purgeUsed.includes(x));
+                }
                 if (JSON.stringify(merged) !== JSON.stringify(localVal)) {
                     await writeAuditEntry(key, "UPDATE", lastAuditDetail.current[key] || "".concat(KEY_LABEL[key] || key, " updated"));
                     lastAuditDetail.current[key] = "";
@@ -4053,6 +4136,7 @@ export default function App() {
                 if (JSON.stringify(stateRef.current[key]) === JSON.stringify(localVal) && JSON.stringify(merged) !== JSON.stringify(localVal)) {
                     setters[key](merged);
                 }
+                return true;
             } catch (err) {
                 // The write to shared storage itself failed (network blip, storage
                 // rate limit, etc.). Deliberately do NOT advance lastSeenRef here.
@@ -4071,6 +4155,7 @@ export default function App() {
                 setTimeout(()=>{
                     queueKeySave(key, ctx);
                 }, 3000);
+                return false;
             } finally{
                 inFlightRef.current.delete(key);
                 // Only clear the "unsaved" flag (and its localStorage backup)
@@ -4093,7 +4178,52 @@ export default function App() {
         const nextTail = prevTail.then(run, run);
         saveQueueRef.current[key] = nextTail;
         return nextTail;
-    }, []);
+    }, [
+        getCtxForKey
+    ]);
+    // Saves the grading settings (Grade Bands + Special Grading Scales) right
+    // now, bypassing the typing debounce, then reads them back from shared
+    // storage to confirm they really landed. Returns { ok, message }.
+    const saveGradingNow = useCallback(async ()=>{
+        const keys = [
+            "mkis_bands",
+            "mkis_special_bands"
+        ];
+        markEditing();
+        try {
+            if (typeof navigator !== "undefined" && !navigator.onLine) return {
+                ok: false,
+                message: "You are offline — the settings are kept on this device and will save when the connection returns."
+            };
+            for (const key of keys){
+                forceWriteRef.current.add(key);
+                const ok = await queueKeySave(key);
+                if (!ok) return {
+                    ok: false,
+                    message: "Could not save to the database. Check the connection and try again."
+                };
+            }
+            for (const key of keys){
+                const stored = await loadShared(key, undefined);
+                if (JSON.stringify(stored) !== JSON.stringify(stateRef.current[key])) return {
+                    ok: false,
+                    message: "The database did not keep the saved settings. Please tell the developer."
+                };
+            }
+            return {
+                ok: true,
+                message: "Saved and confirmed in the database."
+            };
+        } catch (e) {
+            return {
+                ok: false,
+                message: "Could not save: " + (e && e.message ? e.message : "unknown error")
+            };
+        }
+    }, [
+        queueKeySave,
+        markEditing
+    ]);
     // ── Initial load: pull everything from shared storage once on mount ──
     useEffect(()=>{
         let mounted = true;
@@ -4611,6 +4741,16 @@ export default function App() {
                 }
             }));
         stampAudit("mkis_monthlymarks", "Monthly marks RESET — ".concat(cls, " ").concat(term, " ").concat(year, " ").concat(month));
+        // Make sure the reset reaches shared storage even where this device
+        // holds nothing for a learner/month (see purgeBranches).
+        purgePathsRef.current.mkis_monthlymarks = [
+            ...purgePathsRef.current.mkis_monthlymarks || [],
+            ...students.filter((s)=>s.className === cls).map((s)=>[
+                    s.id,
+                    tk,
+                    month
+                ])
+        ];
         setMonthlyMarks((prev)=>{
             const next = {
                 ...prev
@@ -4704,6 +4844,13 @@ export default function App() {
                 }
             }));
         stampAudit("mkis_termmarks", "Term marks RESET — ".concat(cls, " ").concat(term, " ").concat(year));
+        purgePathsRef.current.mkis_termmarks = [
+            ...purgePathsRef.current.mkis_termmarks || [],
+            ...students.filter((s)=>s.className === cls).map((s)=>[
+                    s.id,
+                    tk
+                ])
+        ];
         setTermMarks((prev)=>{
             const next = {
                 ...prev
@@ -5374,6 +5521,7 @@ export default function App() {
         dangerDeleteAllStudents,
         dangerDeleteAllResults,
         dangerResetEverything,
+        saveGradingNow,
         forceRestoreData,
         promoteStudents,
         demoteStudents,
@@ -5956,6 +6104,7 @@ export default function App() {
                                         termMarks: termMarks,
                                         monthlyMarks: monthlyMarks,
                                         bands: bands,
+                                        specialBands: specialBands,
                                         divisions: divisions,
                                         initialStudentId: pupilProfileTargetId,
                                         onConsumeInitial: ()=>setPupilProfileTargetId(null)
@@ -8580,7 +8729,7 @@ function inferIsLowerFromSubjectKeys(keys, fallback) {
     return fallback;
 }
 function PupilProfile(param) {
-    let { students, termMarks, monthlyMarks, bands, divisions, initialStudentId, onConsumeInitial } = param;
+    let { students, termMarks, monthlyMarks, bands: defaultBands, specialBands, divisions, initialStudentId, onConsumeInitial } = param;
     const [pickerText, setPickerText] = useState("");
     const [selectedId, setSelectedId] = useState(initialStudentId || null);
     // Picks up a learner pushed in from Learners Area ("📈 Profile" button) or
@@ -8627,7 +8776,7 @@ function PupilProfile(param) {
                 };
                 const hasBoth = typeof ca === "number" && typeof exam === "number";
                 const av = hasBoth ? Math.round((ca + exam) / 2) : typeof exam === "number" ? exam : typeof ca === "number" ? ca : undefined;
-                const agg = av !== undefined ? aggOf(av, bands) : undefined;
+                const agg = av !== undefined ? aggOf(av, bandsForClass(student.className, defaultBands, specialBands, "End of Term", year, term)) : undefined;
                 return {
                     sub,
                     av,
@@ -8661,7 +8810,8 @@ function PupilProfile(param) {
     }, [
         student,
         termMarks,
-        bands,
+        defaultBands,
+        specialBands,
         divisions
     ]);
     // ── Monthly exam history: one row per Month the pupil has marks for. ──
@@ -8683,7 +8833,7 @@ function PupilProfile(param) {
                     var _m_sub;
                     const mk = (_m_sub = m[sub]) === null || _m_sub === void 0 ? void 0 : _m_sub.mk;
                     const isX = mk === undefined || mk === null;
-                    const agg = !isLower && !isX ? aggOf(mk, bands) : undefined;
+                    const agg = !isLower && !isX ? aggOf(mk, bandsForClass(student.className, defaultBands, specialBands, "Monthly Exams", year, term)) : undefined;
                     return {
                         sub,
                         mk,
@@ -8723,7 +8873,8 @@ function PupilProfile(param) {
     }, [
         student,
         monthlyMarks,
-        bands,
+        defaultBands,
+        specialBands,
         divisions
     ]);
     const termChartData = termHistory.filter((r)=>r.avgPct !== null).map((r)=>({
@@ -9792,11 +9943,12 @@ function MarkEntry(param) {
     // Grading Scale override if one's been set up for it, otherwise the
     // school's normal default bands. Named `bands` so nothing below needs to
     // change to pick this up.
-    const bands = useMemo(()=>bandsForClass(cls, defaultBands, specialBands, "End of Term", year), [
+    const bands = useMemo(()=>bandsForClass(cls, defaultBands, specialBands, "End of Term", year, term), [
         cls,
         defaultBands,
         specialBands,
-        year
+        year,
+        term
     ]);
     // Wraps requestOrApplyTermMark to surface a brief toast whenever an edit
     // was filed for admin approval rather than saved immediately, so teachers
@@ -11102,7 +11254,7 @@ function MockInfo(param) {
             clearInterval(id);
         };
     }, []);
-    const bands = useMemo(()=>bandsForClass(cls, defaultBands, specialBands, mockType, year), [
+    const bands = useMemo(()=>bandsForClass(cls, defaultBands, specialBands, mockType, year, mockType === "Municipal Mock" ? "Term II" : undefined), [
         cls,
         defaultBands,
         specialBands,
@@ -12856,11 +13008,12 @@ function MonthlyExams(param) {
     const subjects = isLower ? LOWER_MONTHLY_SUBJECTS : MONTHLY_SUBJECTS;
     // Special Grading Scale override for the selected class, if any (scoped to
     // the "Monthly Exams" exam type).
-    const bands = useMemo(()=>bandsForClass(cls, defaultBands, specialBands, "Monthly Exams", year), [
+    const bands = useMemo(()=>bandsForClass(cls, defaultBands, specialBands, "Monthly Exams", year, term), [
         cls,
         defaultBands,
         specialBands,
-        year
+        year,
+        term
     ]);
     // ── Bulk Mark Sheet import: accepts either an uploaded CSV file or a
     // marksheet pasted straight from Excel/Sheets (tab-separated) into a
@@ -12955,22 +13108,82 @@ function MonthlyExams(param) {
     const parseMonthlyMarksheet = useCallback((text, fileName)=>{
         const normKey = (h)=>String(h || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
         const NAME_KEYS = [
-            "NAME", "NAMES", "NAMEOFPUPIL", "PUPIL", "PUPILNAME", "STUDENT", "STUDENTNAME", "LEARNER", "LEARNERNAME"
+            "NAME",
+            "NAMES",
+            "NAMEOFPUPIL",
+            "PUPIL",
+            "PUPILNAME",
+            "STUDENT",
+            "STUDENTNAME",
+            "LEARNER",
+            "LEARNERNAME"
         ];
         const SUBJECT_ALIASES = {
-            ENG: ["ENGLISH", "ENGL"],
-            MATH: ["MATHS", "MATHEMATICS", "MTC", "MAT"],
-            MATHS: ["MATH", "MATHEMATICS", "MTC", "MAT"],
-            SST: ["SOCIALSTUDIES", "SOCSTUDIES", "SOC"],
-            SCI: ["SCIENCE"],
-            LITI: ["LIT1", "LITERACYI", "LITERACY1"],
-            LITII: ["LIT2", "LITERACYII", "LITERACY2"],
-            RE: ["RELIGIOUSEDUCATION", "RELIGION", "REL"]
+            ENG: [
+                "ENGLISH",
+                "ENGL"
+            ],
+            MATH: [
+                "MATHS",
+                "MATHEMATICS",
+                "MTC",
+                "MAT"
+            ],
+            MATHS: [
+                "MATH",
+                "MATHEMATICS",
+                "MTC",
+                "MAT"
+            ],
+            SST: [
+                "SOCIALSTUDIES",
+                "SOCSTUDIES",
+                "SOC"
+            ],
+            SCI: [
+                "SCIENCE"
+            ],
+            LITI: [
+                "LIT1",
+                "LITERACYI",
+                "LITERACY1"
+            ],
+            LITII: [
+                "LIT2",
+                "LITERACYII",
+                "LITERACY2"
+            ],
+            RE: [
+                "RELIGIOUSEDUCATION",
+                "RELIGION",
+                "REL"
+            ]
         };
         const MONTH_NAMES = {
-            JAN: "JAN", JANUARY: "JAN", FEB: "FEB", FEBRUARY: "FEB", MAR: "MAR", MARCH: "MAR", APR: "APR", APRIL: "APR",
-            MAY: "MAY", JUN: "JUN", JUNE: "JUN", JUL: "JUL", JULY: "JUL", AUG: "AUG", AUGUST: "AUG",
-            SEP: "SEP", SEPT: "SEP", SEPTEMBER: "SEP", OCT: "OCT", OCTOBER: "OCT", NOV: "NOV", NOVEMBER: "NOV", DEC: "DEC", DECEMBER: "DEC"
+            JAN: "JAN",
+            JANUARY: "JAN",
+            FEB: "FEB",
+            FEBRUARY: "FEB",
+            MAR: "MAR",
+            MARCH: "MAR",
+            APR: "APR",
+            APRIL: "APR",
+            MAY: "MAY",
+            JUN: "JUN",
+            JUNE: "JUN",
+            JUL: "JUL",
+            JULY: "JUL",
+            AUG: "AUG",
+            AUGUST: "AUG",
+            SEP: "SEP",
+            SEPT: "SEP",
+            SEPTEMBER: "SEP",
+            OCT: "OCT",
+            OCTOBER: "OCT",
+            NOV: "NOV",
+            NOVEMBER: "NOV",
+            DEC: "DEC",
+            DECEMBER: "DEC"
         };
         const clean = String(text || "").replace(/^﻿/, "");
         const lines = clean.split(/\r?\n/).filter((l)=>l.trim().length > 0);
@@ -13003,7 +13216,9 @@ function MonthlyExams(param) {
         };
         const pickDelim = (line)=>{
             const opts = [
-                "\t", ",", ";"
+                "	",
+                ",",
+                ";"
             ].map((d)=>[
                     d,
                     countOutsideQuotes(line, d)
@@ -13016,7 +13231,8 @@ function MonthlyExams(param) {
             subjects.forEach((sub)=>{
                 const key = normKey(sub);
                 const wanted = [
-                    key, ...SUBJECT_ALIASES[key] || []
+                    key,
+                    ...SUBJECT_ALIASES[key] || []
                 ];
                 const idx = headers.findIndex((h)=>{
                     let k = normKey(h);
@@ -14952,11 +15168,12 @@ function Assessment(param) {
     }, []);
     const subjects = UPPER_SUBJECTS;
     const tk = "".concat(term, "__").concat(year);
-    const bands = useMemo(()=>bandsForClass(cls, defaultBands, specialBands, "Continuous Assessment", year), [
+    const bands = useMemo(()=>bandsForClass(cls, defaultBands, specialBands, "Continuous Assessment", year, term), [
         cls,
         defaultBands,
         specialBands,
-        year
+        year,
+        term
     ]);
     const classStudents = useMemo(()=>students.filter((s)=>s.className === cls).sort((a, b)=>a.name.localeCompare(b.name)), [
         students,
@@ -15370,7 +15587,6 @@ function Assessment(param) {
         }
     }, "📈 Highest: " + (best || "-") + "  |  Lowest: " + (worst || "-") + "  |  Class Avg: " + (avg || "-") + "  |  DIV I: " + divCounts.I + "  II: " + divCounts.II + "  III: " + divCounts.III + "  IV: " + divCounts.IV + "  U: " + divCounts.U + "  X: " + divCounts.X)))))));
 }
-
 function GroupWork(param) {
     let { students, groupWork, setGroupWork, bands: defaultBands, specialBands, divisions, school, markEditing } = param;
     var _groupWork_cls, _period_marks;
@@ -17248,11 +17464,12 @@ function MonthlyCards(param) {
     const isLower = LOWER_CLASSES.includes(cls);
     const subjects = isLower ? LOWER_MONTHLY_SUBJECTS : MONTHLY_SUBJECTS;
     // Special Grading Scale override for the selected class, if any.
-    const bands = useMemo(()=>bandsForClass(cls, defaultBands, specialBands, "Monthly Exams", year), [
+    const bands = useMemo(()=>bandsForClass(cls, defaultBands, specialBands, "Monthly Exams", year, term), [
         cls,
         defaultBands,
         specialBands,
-        year
+        year,
+        term
     ]);
     const tk = "".concat(term, "__").concat(year);
     const months = TERM_MONTHS[term] || [];
@@ -17999,11 +18216,12 @@ function MonthlySlips(param) {
     const isLower = LOWER_CLASSES.includes(cls);
     const subjects = isLower ? LOWER_MONTHLY_SUBJECTS : MONTHLY_SUBJECTS;
     // Special Grading Scale override for the selected class, if any.
-    const bands = useMemo(()=>bandsForClass(cls, defaultBands, specialBands, "Monthly Exams", year), [
+    const bands = useMemo(()=>bandsForClass(cls, defaultBands, specialBands, "Monthly Exams", year, term), [
         cls,
         defaultBands,
         specialBands,
-        year
+        year,
+        term
     ]);
     const tk = "".concat(term, "__").concat(year);
     const months = TERM_MONTHS[term] || [];
@@ -26838,12 +27056,13 @@ function ResultSheets(param) {
         };
     }, []);
     // Special Grading Scale override for the selected class, if any.
-    const bands = useMemo(()=>bandsForClass(cls, defaultBands, specialBands, isCA ? "Continuous Assessment" : "End of Term", year), [
+    const bands = useMemo(()=>bandsForClass(cls, defaultBands, specialBands, isCA ? "Continuous Assessment" : "End of Term", year, term), [
         isCA,
         cls,
         defaultBands,
         specialBands,
-        year
+        year,
+        term
     ]);
     const tk = "".concat(term, "__").concat(year);
     const classStudents = useMemo(()=>students.filter((s)=>s.className === cls).sort((a, b)=>a.name.localeCompare(b.name)), [
@@ -27759,12 +27978,13 @@ function ReportCards(param) {
     // the "Municipal Mock" scale (instead of "End of Term") whenever this
     // page is showing P7 Term II Mock results, so grading matches what was
     // configured for the Mock exam itself.
-    const bands = useMemo(()=>bandsForClass(cls, defaultBands, specialBands, usesMunicipalMock ? "Municipal Mock" : "End of Term", year), [
+    const bands = useMemo(()=>bandsForClass(cls, defaultBands, specialBands, usesMunicipalMock ? "Municipal Mock" : "End of Term", year, term), [
         cls,
         defaultBands,
         specialBands,
         year,
-        usesMunicipalMock
+        usesMunicipalMock,
+        term
     ]);
     const tk = "".concat(term, "__").concat(year);
     const mk = "Municipal Mock__".concat(year);
@@ -28999,7 +29219,7 @@ function reportPupilPassStatus(students, classesFilter, term, year, subjectsFor,
                 pass: totMk >= 140
             });
         } else {
-            const classBands = bandsForClass(s.className, bands, specialBands, "End of Term", year);
+            const classBands = bandsForClass(s.className, bands, specialBands, "End of Term", year, term);
             let totAgg = 0, count = 0, hasF9 = false;
             subs.forEach((sub)=>{
                 const p = reportSubjectPct(s, sub, false, term, year, termMarksData, mockMarksData, pleResultsData);
@@ -29048,7 +29268,7 @@ function upperGradeAndDivisionBreakdown(students, classesFilter, term, year, sub
     let divTotal = 0;
     students.filter((s)=>classesFilter.includes(s.className) && UPPER_CLASSES.includes(s.className)).forEach((s)=>{
         const subs = subjectsFor(s.className);
-        const classBands = bandsForClass(s.className, bands, specialBands, "End of Term", year);
+        const classBands = bandsForClass(s.className, bands, specialBands, "End of Term", year, term);
         let totAgg = 0, count = 0, hasF9 = false;
         subs.forEach((sub)=>{
             const p = reportSubjectPct(s, sub, false, term, year, termMarksData, mockMarksData, pleResultsData);
@@ -29108,7 +29328,7 @@ function upperClassAchievers(students, classesFilter, term, year, subjectsFor, t
     const out = [];
     UPPER_CLASSES.filter((c)=>classesFilter.includes(c)).forEach((c)=>{
         const subs = subjectsFor(c);
-        const classBands = bandsForClass(c, bands, specialBands, "End of Term", year);
+        const classBands = bandsForClass(c, bands, specialBands, "End of Term", year, term);
         const rows = [];
         students.filter((s)=>s.className === c).forEach((s)=>{
             let totMk = 0, totAgg = 0, count = 0, hasF9 = false;
@@ -29532,7 +29752,7 @@ function Reports(param) {
         let repBands = bands;
         pupilPcts.forEach((param)=>{
             let { student, avgPct } = param;
-            const b = bandsForClass(student.className, bands, specialBands, "End of Term", year);
+            const b = bandsForClass(student.className, bands, specialBands, "End of Term", year, term);
             const label = gradeLabel(Math.round(avgPct), b);
             counts[label] = (counts[label] || 0) + 1;
         });
@@ -32141,8 +32361,52 @@ function AccountManager(param) {
     });
 }
 // ─── SETTINGS ────────────────────────────────────────────────────────────────
+// "Save now" button for the grading settings: flushes Grade Bands and Special
+// Grading Scales straight to the database and reads them back to confirm.
+function SaveGradingButton(param) {
+    let { save } = param;
+    const [busy, setBusy] = useState(false);
+    const [res, setRes] = useState(null);
+    if (!save) return null;
+    return /*#__PURE__*/ _jsxs("div", {
+        style: {
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            flexWrap: "wrap",
+            marginBottom: 12
+        },
+        children: [
+            /*#__PURE__*/ _jsx("button", {
+                type: "button",
+                disabled: busy,
+                onClick: async ()=>{
+                    setBusy(true);
+                    setRes(null);
+                    const r = await save();
+                    setRes(r);
+                    setBusy(false);
+                },
+                style: {
+                    ...btnPrimary,
+                    padding: "7px 14px",
+                    fontSize: 12
+                },
+                children: busy ? "Saving…" : "💾 Save grading settings now"
+            }),
+            res && /*#__PURE__*/ _jsx("span", {
+                style: {
+                    fontSize: 12,
+                    fontWeight: 600,
+                    color: res.ok ? "#16a34a" : "#dc2626"
+                },
+                children: (res.ok ? "✅ " : "❌ ") + res.message
+            })
+        ]
+    });
+}
 function Settings(param) {
-    let { school, setSchool, bands, setBands, specialBands, setSpecialBands, divisions, setDivisions, accounts, setAccounts, role, currentUser, students, setStudents, setTermMarks, setMonthlyMarks, initials, setInitials, markEditing, dangerDeleteAllStudents, dangerDeleteAllResults, dangerResetEverything } = param;
+    let { school, setSchool, bands, setBands, specialBands, setSpecialBands, divisions, setDivisions, accounts, setAccounts, role, currentUser, students, setStudents, setTermMarks, setMonthlyMarks, initials, setInitials, markEditing, dangerDeleteAllStudents, dangerDeleteAllResults, dangerResetEverything, saveGradingNow } = param;
     const [curPw, setCurPw] = useState("");
     const [newPw, setNewPw] = useState("");
     const [confirmPw, setConfirmPw] = useState("");
@@ -32186,15 +32450,18 @@ function Settings(param) {
     // The named Scales ("Scale 1", "Scale 2", ...) configured for the selected
     // class in the selected Year. Handles the legacy pre-Year/pre-multi-Scale
     // shapes internally -- see scalesForClassYear.
-    const specialScales = scalesForClassYear(specialBands, specialCls, specialYear);
-    // Rewrites the list of Scales for the selected class/Year, always saving
-    // in the current Year-keyed shape (this is also how legacy data gets
-    // migrated the first time it's touched here).
-    const updateScales = (updater)=>{
+    // Every Scale that applies to the selected class in the selected Year --
+    // including ones stored under another class but ticked for this one.
+    const specialEntries = appliedScaleEntries(specialBands, specialCls, specialYear);
+    const specialScales = specialEntries.map((e)=>e.scale);
+    // Rewrites the list of Scales stored under `owner` for the selected Year,
+    // always saving in the current Year-keyed shape (this is also how legacy
+    // data gets migrated the first time it's touched here).
+    const updateScales = (owner, updater)=>{
         markEditing();
         setSpecialBands((prev)=>{
-            const curScales = scalesForClassYear(prev, specialCls, specialYear);
-            const prevEntry = prev[specialCls];
+            const curScales = scalesForClassYear(prev, owner, specialYear);
+            const prevEntry = prev[owner];
             const isLegacy = Array.isArray(prevEntry) || Array.isArray(prevEntry === null || prevEntry === void 0 ? void 0 : prevEntry.bands);
             const prevYearMap = prevEntry && !isLegacy ? prevEntry : {};
             const nextEntry = {
@@ -32204,41 +32471,41 @@ function Settings(param) {
                 }
             };
             if (isLegacy) {
-                // Explicitly null out the old bands/examTypes keys (rather than
-                // just not carrying them forward) so the sync merge on save
-                // (deepMergeObjects, which only overwrites keys present locally
-                // and otherwise leaves whatever remote storage already has) drops
-                // them from storage instead of merging them back in alongside the
-                // new [year] key -- leftover legacy keys are what made a newly
-                // added Scale silently disappear on a class that already had one.
+                // Explicitly null out the old bands/examTypes keys so the sync
+                // merge (deepMergeObjects) drops them instead of merging them
+                // back in alongside the new [year] key.
                 nextEntry.bands = undefined;
                 nextEntry.examTypes = undefined;
             }
             return {
                 ...prev,
-                [specialCls]: nextEntry
+                [owner]: nextEntry
             };
         });
     };
-    // Adds a new Scale, auto-named "Scale N" (N = one more than however many
-    // Scales already exist for this class/Year).
+    // Adds a new Scale for the selected class, auto-named "Scale N". New scales
+    // start ticked for the selected class and for every Term; the user then
+    // ticks any other classes (P1..P7) and exam types it should cover.
     const addScale = ()=>{
-        updateScales((scales)=>[
+        updateScales(specialCls, (scales)=>[
                 ...scales,
                 {
                     name: "Scale ".concat(scales.length + 1),
                     bands: bands.map((b)=>({
                             ...b
                         })),
-                    examTypes: []
+                    examTypes: [],
+                    classes: [
+                        specialCls
+                    ],
+                    terms: [
+                        ...TERMS
+                    ]
                 }
             ]);
     };
-    // Removes one Scale, then renumbers any still-default-named "Scale N"
-    // entries so the sequence stays clean (a Scale the user renamed to
-    // something custom is left alone).
-    const removeScale = (idx)=>{
-        updateScales((scales)=>{
+    const removeScale = (owner, idx)=>{
+        updateScales(owner, (scales)=>{
             const remaining = scales.filter((_, i)=>i !== idx);
             let n = 0;
             return remaining.map((sc)=>/^Scale \d+$/.test(sc.name) ? {
@@ -32247,34 +32514,48 @@ function Settings(param) {
                 } : sc);
         });
     };
-    const renameScale = (idx, name)=>{
-        updateScales((scales)=>scales.map((sc, i)=>i === idx ? {
+    const renameScale = (owner, idx, name)=>{
+        updateScales(owner, (scales)=>scales.map((sc, i)=>i === idx ? {
                     ...sc,
                     name
                 } : sc));
     };
-    const updateScaleBands = (idx, bandsUpdater)=>{
-        updateScales((scales)=>scales.map((sc, i)=>i === idx ? {
+    const updateScaleBands = (owner, idx, bandsUpdater)=>{
+        updateScales(owner, (scales)=>scales.map((sc, i)=>i === idx ? {
                     ...sc,
                     bands: bandsUpdater(sc.bands || [])
                 } : sc));
     };
-    // Toggles whether one exam type (End of Term / Monthly Exams / Municipal
-    // Mock / TAEB Mock) is covered by one Scale.
-    const toggleScaleExamType = (idx, examType)=>{
-        updateScales((scales)=>scales.map((sc, i)=>{
+    // Generic "toggle one value in a list on a Scale" used by the exam-type,
+    // class and Term checkboxes. `current` is what the list is treated as when
+    // the Scale has never had that field saved (older data).
+    const toggleScaleList = (owner, idx, field, value, current)=>{
+        updateScales(owner, (scales)=>scales.map((sc, i)=>{
                 if (i !== idx) return sc;
-                const curTypes = sc.examTypes || [];
-                const nextTypes = curTypes.includes(examType) ? curTypes.filter((t)=>t !== examType) : [
-                    ...curTypes,
-                    examType
+                const cur = Array.isArray(sc[field]) ? sc[field] : current;
+                const next = cur.includes(value) ? cur.filter((t)=>t !== value) : [
+                    ...cur,
+                    value
                 ];
                 return {
                     ...sc,
-                    examTypes: nextTypes
+                    [field]: next
                 };
             }));
     };
+    const setScaleList = (owner, idx, field, list)=>{
+        updateScales(owner, (scales)=>scales.map((sc, i)=>i === idx ? {
+                    ...sc,
+                    [field]: list
+                } : sc));
+    };
+    const toggleScaleExamType = (owner, idx, examType)=>toggleScaleList(owner, idx, "examTypes", examType, []);
+    const toggleScaleClass = (owner, idx, c)=>toggleScaleList(owner, idx, "classes", c, [
+            owner
+        ]);
+    const toggleScaleTerm = (owner, idx, t)=>toggleScaleList(owner, idx, "terms", t, [
+            ...TERMS
+        ]);
     const handlePwChange = ()=>{
         if (!curPw) {
             setPwMsg("Enter your current password.");
@@ -32863,13 +33144,16 @@ function Settings(param) {
                         },
                         children: "🌟 Special Grading Scale"
                     }),
+                    /*#__PURE__*/ _jsx(SaveGradingButton, {
+                        save: saveGradingNow
+                    }),
                     /*#__PURE__*/ _jsx("div", {
                         style: {
                             fontSize: 12,
                             color: "#6b7280",
                             marginBottom: 14
                         },
-                        children: 'An optional alternate grading scale for a single class in a single academic Year. Pick a class and Year below, then add one or more Scales — each named "Scale 1", "Scale 2" etc. automatically — and tick which exam types each Scale should apply to. Only those exam types use that Scale; every exam type left unticked (and every other class or Year) keeps using the standard Grade Bands below.'
+                        children: 'An optional alternate grading scale. Pick a class and Year below, then add one or more Scales — each named "Scale 1", "Scale 2" etc. automatically. For each Scale, tick the classes (P1 to P7), the terms and the exam types it should apply to. A Scale is used only for the ticked classes, terms and exam types; everything else (and every other Year) keeps using the standard Grade Bands below.'
                     }),
                     /*#__PURE__*/ _jsxs("div", {
                         style: {
@@ -32915,13 +33199,13 @@ function Settings(param) {
                             })
                         ]
                     }),
-                    specialScales.length > 0 ? /*#__PURE__*/ _jsx("div", {
+                    specialEntries.length > 0 ? /*#__PURE__*/ _jsx("div", {
                         style: {
                             display: "flex",
                             flexDirection: "column",
                             gap: 16
                         },
-                        children: specialScales.map((scale, idx)=>/*#__PURE__*/ _jsxs("div", {
+                        children: specialEntries.map(({ scale, owner, idx: sIdx }, idx)=>/*#__PURE__*/ _jsxs("div", {
                                 style: {
                                     border: "1px solid #fde68a",
                                     borderRadius: 10,
@@ -32940,7 +33224,7 @@ function Settings(param) {
                                         children: [
                                             /*#__PURE__*/ _jsx("input", {
                                                 value: scale.name || "",
-                                                onChange: (e)=>renameScale(idx, e.target.value),
+                                                onChange: (e)=>renameScale(owner, sIdx, e.target.value),
                                                 style: {
                                                     ...inp,
                                                     fontWeight: 700,
@@ -32957,13 +33241,15 @@ function Settings(param) {
                                                 },
                                                 children: [
                                                     "for ",
-                                                    specialCls,
+                                                    (Array.isArray(scale.classes) ? scale.classes : [
+                                                        owner
+                                                    ]).join(", ") || "no classes",
                                                     " \xb7 ",
                                                     specialYear
                                                 ]
                                             }),
                                             /*#__PURE__*/ _jsx("button", {
-                                                onClick: ()=>removeScale(idx),
+                                                onClick: ()=>removeScale(owner, sIdx),
                                                 style: {
                                                     ...btnDanger,
                                                     padding: "5px 12px",
@@ -32971,6 +33257,166 @@ function Settings(param) {
                                                     marginLeft: "auto"
                                                 },
                                                 children: "✕ Remove Scale"
+                                            })
+                                        ]
+                                    }),
+                                    /*#__PURE__*/ _jsxs("div", {
+                                        style: {
+                                            marginBottom: 12
+                                        },
+                                        children: [
+                                            /*#__PURE__*/ _jsxs("div", {
+                                                style: {
+                                                    display: "flex",
+                                                    alignItems: "center",
+                                                    gap: 10,
+                                                    marginBottom: 6,
+                                                    flexWrap: "wrap"
+                                                },
+                                                children: [
+                                                    /*#__PURE__*/ _jsx("span", {
+                                                        style: {
+                                                            fontSize: 12,
+                                                            fontWeight: 700,
+                                                            color: "#92400e"
+                                                        },
+                                                        children: "Applies to these classes:"
+                                                    }),
+                                                    /*#__PURE__*/ _jsx("button", {
+                                                        type: "button",
+                                                        onClick: ()=>setScaleList(owner, sIdx, "classes", [...ALL_CLASSES]),
+                                                        style: {
+                                                            ...btnGhost,
+                                                            padding: "2px 8px",
+                                                            fontSize: 11
+                                                        },
+                                                        children: "Select all"
+                                                    }),
+                                                    /*#__PURE__*/ _jsx("button", {
+                                                        type: "button",
+                                                        onClick: ()=>setScaleList(owner, sIdx, "classes", []),
+                                                        style: {
+                                                            ...btnGhost,
+                                                            padding: "2px 8px",
+                                                            fontSize: 11
+                                                        },
+                                                        children: "Clear"
+                                                    })
+                                                ]
+                                            }),
+                                            /*#__PURE__*/ _jsx("div", {
+                                                style: {
+                                                    display: "flex",
+                                                    gap: 14,
+                                                    flexWrap: "wrap"
+                                                },
+                                                children: ALL_CLASSES.map((v)=>/*#__PURE__*/ _jsxs("label", {
+                                                        style: {
+                                                            display: "flex",
+                                                            alignItems: "center",
+                                                            gap: 6,
+                                                            fontSize: 13,
+                                                            cursor: "pointer"
+                                                        },
+                                                        children: [
+                                                            /*#__PURE__*/ _jsx("input", {
+                                                                type: "checkbox",
+                                                                checked: (Array.isArray(scale.classes) ? scale.classes : [owner]).includes(v),
+                                                                onChange: ()=>toggleScaleClass(owner, sIdx, v)
+                                                            }),
+                                                            v
+                                                        ]
+                                                    }, v))
+                                            }),
+                                            (Array.isArray(scale.classes) ? scale.classes : [owner]).length === 0 && /*#__PURE__*/ _jsxs("div", {
+                                                style: {
+                                                    fontSize: 12,
+                                                    color: "#dc2626",
+                                                    marginTop: 6
+                                                },
+                                                children: [
+                                                    "No classes selected — this Scale won't be used anywhere until at least one class is ticked."
+                                                ]
+                                            })
+                                        ]
+                                    }),
+                                    /*#__PURE__*/ _jsxs("div", {
+                                        style: {
+                                            marginBottom: 12
+                                        },
+                                        children: [
+                                            /*#__PURE__*/ _jsxs("div", {
+                                                style: {
+                                                    display: "flex",
+                                                    alignItems: "center",
+                                                    gap: 10,
+                                                    marginBottom: 6,
+                                                    flexWrap: "wrap"
+                                                },
+                                                children: [
+                                                    /*#__PURE__*/ _jsx("span", {
+                                                        style: {
+                                                            fontSize: 12,
+                                                            fontWeight: 700,
+                                                            color: "#92400e"
+                                                        },
+                                                        children: "Applies to these terms:"
+                                                    }),
+                                                    /*#__PURE__*/ _jsx("button", {
+                                                        type: "button",
+                                                        onClick: ()=>setScaleList(owner, sIdx, "terms", [...TERMS]),
+                                                        style: {
+                                                            ...btnGhost,
+                                                            padding: "2px 8px",
+                                                            fontSize: 11
+                                                        },
+                                                        children: "Select all"
+                                                    }),
+                                                    /*#__PURE__*/ _jsx("button", {
+                                                        type: "button",
+                                                        onClick: ()=>setScaleList(owner, sIdx, "terms", []),
+                                                        style: {
+                                                            ...btnGhost,
+                                                            padding: "2px 8px",
+                                                            fontSize: 11
+                                                        },
+                                                        children: "Clear"
+                                                    })
+                                                ]
+                                            }),
+                                            /*#__PURE__*/ _jsx("div", {
+                                                style: {
+                                                    display: "flex",
+                                                    gap: 14,
+                                                    flexWrap: "wrap"
+                                                },
+                                                children: TERMS.map((v)=>/*#__PURE__*/ _jsxs("label", {
+                                                        style: {
+                                                            display: "flex",
+                                                            alignItems: "center",
+                                                            gap: 6,
+                                                            fontSize: 13,
+                                                            cursor: "pointer"
+                                                        },
+                                                        children: [
+                                                            /*#__PURE__*/ _jsx("input", {
+                                                                type: "checkbox",
+                                                                checked: (Array.isArray(scale.terms) ? scale.terms : TERMS).includes(v),
+                                                                onChange: ()=>toggleScaleTerm(owner, sIdx, v)
+                                                            }),
+                                                            v
+                                                        ]
+                                                    }, v))
+                                            }),
+                                            (Array.isArray(scale.terms) ? scale.terms : TERMS).length === 0 && /*#__PURE__*/ _jsxs("div", {
+                                                style: {
+                                                    fontSize: 12,
+                                                    color: "#dc2626",
+                                                    marginTop: 6
+                                                },
+                                                children: [
+                                                    "No terms selected — this Scale won't be used anywhere until at least one term is ticked."
+                                                ]
                                             })
                                         ]
                                     }),
@@ -33006,7 +33452,7 @@ function Settings(param) {
                                                             /*#__PURE__*/ _jsx("input", {
                                                                 type: "checkbox",
                                                                 checked: (scale.examTypes || []).includes(et),
-                                                                onChange: ()=>toggleScaleExamType(idx, et)
+                                                                onChange: ()=>toggleScaleExamType(owner, sIdx, et)
                                                             }),
                                                             et
                                                         ]
@@ -33078,7 +33524,7 @@ function Settings(param) {
                                                                                 value: b[f],
                                                                                 onChange: (e)=>{
                                                                                     const val = f === "min" || f === "max" ? Number(e.target.value) : e.target.value;
-                                                                                    updateScaleBands(idx, (arr)=>arr.map((x, j)=>j === i ? {
+                                                                                    updateScaleBands(owner, sIdx, (arr)=>arr.map((x, j)=>j === i ? {
                                                                                                 ...x,
                                                                                                 [f]: val
                                                                                             } : x));
@@ -33096,7 +33542,7 @@ function Settings(param) {
                                                                             padding: "4px 6px"
                                                                         },
                                                                         children: /*#__PURE__*/ _jsx("button", {
-                                                                            onClick: ()=>updateScaleBands(idx, (arr)=>arr.filter((_, j)=>j !== i)),
+                                                                            onClick: ()=>updateScaleBands(owner, sIdx, (arr)=>arr.filter((_, j)=>j !== i)),
                                                                             style: {
                                                                                 ...btnDanger,
                                                                                 padding: "3px 8px",
@@ -33111,7 +33557,7 @@ function Settings(param) {
                                                 ]
                                             }),
                                             /*#__PURE__*/ _jsx("button", {
-                                                onClick: ()=>updateScaleBands(idx, (arr)=>[
+                                                onClick: ()=>updateScaleBands(owner, sIdx, (arr)=>[
                                                             ...arr,
                                                             {
                                                                 min: 0,
@@ -33166,6 +33612,9 @@ function Settings(param) {
                             fontWeight: 700
                         },
                         children: "🎯 Grade Bands"
+                    }),
+                    /*#__PURE__*/ _jsx(SaveGradingButton, {
+                        save: saveGradingNow
                     }),
                     /*#__PURE__*/ _jsxs("div", {
                         style: {
@@ -33237,13 +33686,16 @@ function Settings(param) {
                                                             padding: "4px 6px"
                                                         },
                                                         children: /*#__PURE__*/ _jsx("button", {
-                                                            onClick: ()=>setBands((prev)=>prev.filter((_, j)=>j !== i)),
+                                                            onClick: ()=>{
+                                                                markEditing();
+                                                                setBands((prev)=>prev.filter((_, j)=>j !== i));
+                                                            },
                                                             style: {
                                                                 ...btnDanger,
                                                                 padding: "3px 8px",
                                                                 fontSize: 11
                                                             },
-                                                            children: "?"
+                                                            children: "✕"
                                                         })
                                                     })
                                                 ]
